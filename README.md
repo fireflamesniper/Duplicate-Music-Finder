@@ -16,11 +16,14 @@ A Windows GUI app that scans a folder and its subfolders for audio files, then f
 ## Run
 Double-click `Run Duplicate Music Finder.bat`, or run `python duplicate_music_finder.py`.
 
-The first 3 minutes of each file are analysed. Lower the "Min similarity %" setting to catch heavily re-encoded copies, or raise it to see only near-exact copies.
+The first 3 minutes of each file are analysed. The "Min similarity %" filter updates the results instantly, with no rescan needed. Raise it to hide weaker matches and see only near-exact copies, or lower it (down to 10%) to show heavily re-encoded copies. Files hidden by the filter are automatically unticked, so they can never be recycled by accident.
+
+The File, Difference and Folder columns widen to fit their full text. To see the columns past the edge of the window, drag the scrollbar at the bottom of the list, hold **Shift** while turning the mouse wheel, or press the **Left / Right** arrow keys. You can also drag the edges of the column headers to resize them.
 
 ## Saved scans, ignore list, export
 - Every finished scan is saved automatically, and saved again after you recycle files or ignore a group. Next time you open the app, it asks whether to load the previous scan. Files deleted since then are left out. You can also use **File → Load last saved scan** or **File → Save scan now**.
 - Right-click a group (or any file in it) and choose **Not the same — ignore this group in future scans**. Those files will never be grouped together again. To undo this, use **Ignore list → Manage ignored groups…**.
+- **Excluded folders → Exclude a folder…** adds a folder that scans will skip, together with all its subfolders and files. You can also right-click any file and choose **Exclude this file's folder from scans**. Excluded files disappear from the current results straight away. Manage or remove exclusions under **Excluded folders → Manage excluded folders…**. Files in a folder you un-exclude show up again after the next scan.
 - **File → Export results** saves the groups as a readable `.txt` file or a `.csv` file that opens in Excel.
 - Saved data lives in `%APPDATA%\DuplicateMusicFinder\` (`last_scan.json`, `ignored_groups.json`).
 

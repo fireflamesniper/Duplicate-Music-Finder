@@ -43,6 +43,7 @@ FFMPEG, FFPROBE = find_tool("ffmpeg"), find_tool("ffprobe")
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "DuplicateMusicFinder")
 SCAN_FILE = os.path.join(DATA_DIR, "last_scan.json")
 IGNORE_FILE = os.path.join(DATA_DIR, "ignored_groups.json")
+EXCLUDE_FILE = os.path.join(DATA_DIR, "excluded_folders.json")
 
 
 def path_key(p):
@@ -63,6 +64,42 @@ def write_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
     os.replace(tmp, path)
+
+
+class ExcludedFolders:
+    """Folders the scanner skips, together with everything inside them."""
+
+    def __init__(self):
+        self.folders = [os.path.normpath(f) for f in read_json(EXCLUDE_FILE, []) if isinstance(f, str)]
+        self._rebuild()
+
+    def _rebuild(self):
+        self.keys = [path_key(f).rstrip("\\/") for f in self.folders]
+
+    def contains(self, path):
+        k = path_key(path)
+        return any(k == e or k.startswith(e + os.sep) for e in self.keys)
+
+    def add(self, folder):
+        folder = os.path.normpath(folder)
+        if path_key(folder) in self.keys:
+            return False
+        self.folders.append(folder)
+        self.folders.sort(key=str.lower)
+        self._rebuild()
+        write_json(EXCLUDE_FILE, self.folders)
+        return True
+
+    def remove(self, folder):
+        self.folders = [f for f in self.folders if f != folder]
+        self._rebuild()
+        write_json(EXCLUDE_FILE, self.folders)
+
+    def copy(self):
+        c = ExcludedFolders.__new__(ExcludedFolders)
+        c.folders = list(self.folders)
+        c._rebuild()
+        return c
 
 
 class IgnoreList:
@@ -215,6 +252,53 @@ def candidate_pairs(fps):
     return {k for k, v in counts.items() if v >= 3}
 
 
+SIM_FLOOR = 10   # lowest similarity a scan records; the GUI filter can go down to this
+
+
+def build_groups(meta, pairs, min_sim, ignore):
+    """Group files linked by pairs with similarity >= min_sim, never joining
+    files the ignore list says differ. Returns [(best_id, [(id, sim_vs_best), ...]), ...]."""
+    parent, comp = {}, {}
+
+    def find(a):
+        parent.setdefault(a, a)
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    links = sorted(((s, a, b) for (a, b), s in pairs.items()
+                    if s >= min_sim and a in meta and b in meta), reverse=True)
+    for s, a, b in links:
+        if ignore.ignored(meta[a]["path"], meta[b]["path"]):
+            continue
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            continue
+        ca, cb = comp.get(ra, [ra]), comp.get(rb, [rb])
+        if ignore.groups and any(ignore.ignored(meta[x]["path"], meta[y]["path"]) for x in ca for y in cb):
+            continue
+        parent[ra] = rb
+        comp[rb] = ca + cb
+        comp.pop(ra, None)
+    result = []
+    for members in comp.values():
+        best = max(members, key=lambda i: (meta[i]["quality"], meta[i]["duration"], meta[i]["size"]))
+        rows = []
+        for i in members:
+            if i == best:
+                rows.append((i, 100.0))
+                continue
+            s = pairs.get((min(i, best), max(i, best)))
+            if s is None:   # not compared directly with the best copy: use its strongest link in the group
+                s = max(pairs.get((min(i, j), max(i, j)), 0.0) for j in members if j != i)
+            rows.append((i, s))
+        rows.sort(key=lambda r: (r[0] != best, -r[1]))
+        result.append((best, rows))
+    result.sort(key=lambda g: os.path.basename(meta[g[0]]["path"]).lower())
+    return result
+
+
 # ---------------------------------------------------------------- helpers
 def fmt_size(n):
     for u in ("B", "KB", "MB", "GB"):
@@ -259,9 +343,12 @@ class App(tk.Tk):
         self.minsize(900, 450)
         self.q = queue.Queue()
         self.meta, self.groups, self.checked = {}, [], set()
+        self.pairs = {}          # (id_a, id_b) -> similarity %, everything >= SIM_FLOOR
+        self._filter_job = None
         self.item_file = {}
         self.cancel = threading.Event()
         self.ignore = IgnoreList()
+        self.excluded = ExcludedFolders()
         self.scan_folder = ""
         self._build()
         self.after(100, self._poll)
@@ -286,6 +373,10 @@ class App(tk.Tk):
         im = tk.Menu(menubar, tearoff=0)
         im.add_command(label="Manage ignored groups…", command=self._manage_ignored)
         menubar.add_cascade(label="Ignore list", menu=im)
+        em = tk.Menu(menubar, tearoff=0)
+        em.add_command(label="Exclude a folder…", command=self._exclude_browse)
+        em.add_command(label="Manage excluded folders…", command=self._manage_excluded)
+        menubar.add_cascade(label="Excluded folders", menu=em)
         self.config(menu=menubar)
 
         top = ttk.Frame(self, padding=8)
@@ -296,7 +387,8 @@ class App(tk.Tk):
         ttk.Button(top, text="Browse…", command=self._browse).pack(side="left")
         ttk.Label(top, text="  Min similarity %:").pack(side="left")
         self.min_sim = tk.IntVar(value=60)
-        ttk.Spinbox(top, from_=10, to=100, textvariable=self.min_sim, width=5).pack(side="left")
+        ttk.Spinbox(top, from_=SIM_FLOOR, to=100, textvariable=self.min_sim, width=5).pack(side="left")
+        self.min_sim.trace_add("write", lambda *_: self._schedule_filter())
         self.scan_btn = ttk.Button(top, text="Scan", command=self._scan)
         self.scan_btn.pack(side="left", padx=6)
         self.stop_btn = ttk.Button(top, text="Stop", command=self.cancel.set, state="disabled")
@@ -319,11 +411,14 @@ class App(tk.Tk):
                  "format": ("Format", 70), "samplerate": ("Sample rate", 95), "duration": ("Length", 70),
                  "size": ("Size", 80), "difference": ("Difference vs best", 330), "path": ("Folder", 300)}
         self.tree.heading("#0", text="File")
-        self.tree.column("#0", width=280)
+        # Columns never stretch: they keep their full width and the horizontal
+        # scrollbar (or Shift+mouse wheel) reveals whatever doesn't fit.
+        self.tree.column("#0", width=280, minwidth=120, stretch=False)
         for c, (t, w) in heads.items():
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="center" if c not in ("difference", "path") else "w",
-                             stretch=c in ("difference", "path"))
+            self.tree.column(c, width=w, minwidth=30, stretch=False,
+                             anchor="center" if c not in ("difference", "path") else "w")
+        self._base_widths = {"#0": 280, "difference": 330, "path": 300}
         vs = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         hs = ttk.Scrollbar(mid, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -339,6 +434,9 @@ class App(tk.Tk):
         self.tree.bind("<space>", self._toggle_selected)
         self.tree.bind("<Double-1>", self._play)
         self.tree.bind("<Button-3>", self._context)
+        self.tree.bind("<Shift-MouseWheel>", self._hscroll)
+        self.tree.bind("<Left>", lambda e: self.tree.xview_scroll(-40, "units") or "break")
+        self.tree.bind("<Right>", lambda e: self.tree.xview_scroll(40, "units") or "break")
 
         bottom = ttk.Frame(self, padding=8)
         bottom.pack(fill="x")
@@ -359,21 +457,35 @@ class App(tk.Tk):
         if not os.path.isdir(folder):
             messagebox.showwarning("Folder", "Please choose a valid folder.")
             return
+        if self.excluded.contains(folder):
+            messagebox.showwarning("Excluded folder",
+                                   "This folder is on the excluded list (or inside an excluded folder), "
+                                   "so there is nothing to scan.\n\n"
+                                   "Remove it under Excluded folders → Manage excluded folders… to scan it.")
+            return
         self.cancel.clear()
         self.scan_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
         self.tree.delete(*self.tree.get_children())
         self.checked.clear()
         self.scan_folder = folder = os.path.normpath(folder)
-        threading.Thread(target=self._worker, args=(folder, self.min_sim.get(), self.ignore.snapshot()),
-                         daemon=True).start()
+        threading.Thread(target=self._worker, args=(folder,), daemon=True).start()
 
-    def _worker(self, folder, min_sim, ignore):
+    def _worker(self, folder):
         try:
             folder = os.path.normpath(folder)
-            files = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs
-                     if os.path.splitext(f)[1].lower() in AUDIO_EXTS]
-            self.q.put(("status", f"Found {len(files)} audio files. Analysing…", 0, len(files)))
+            excl = self.excluded.copy()
+            files, skipped = [], 0
+            if not excl.contains(folder):
+                for r, dirs, fs in os.walk(folder):
+                    kept = [d for d in dirs if not excl.contains(os.path.join(r, d))]
+                    skipped += len(dirs) - len(kept)
+                    dirs[:] = kept          # don't descend into excluded folders
+                    files += [os.path.join(r, f) for f in fs
+                              if os.path.splitext(f)[1].lower() in AUDIO_EXTS
+                              and not excl.contains(os.path.join(r, f))]
+            note = f" Skipped {skipped} excluded folder(s)." if skipped else ""
+            self.q.put(("status", f"Found {len(files)} audio files.{note} Analysing…", 0, len(files)))
             meta, fps = {}, {}
 
             def job(i):
@@ -394,64 +506,22 @@ class App(tk.Tk):
                         self.q.put(("status", f"Analysing {done}/{len(files)}: "
                                               f"{os.path.basename(files[i])}", done, len(files)))
             if self.cancel.is_set():
-                self.q.put(("done", "Scan stopped.", {}, []))
+                self.q.put(("done", "Scan stopped.", {}, {}))
                 return
             self.q.put(("status", "Comparing fingerprints…", 0, 1))
-            pairs = candidate_pairs(fps)
-            parent = {i: i for i in meta}
-
-            def find(a):
-                while parent[a] != a:
-                    parent[a] = parent[parent[a]]
-                    a = parent[a]
-                return a
-
-            sims, comp = {}, {}
-            for n, (a, b) in enumerate(sorted(pairs)):
+            cands = sorted(candidate_pairs(fps))
+            sims = {}
+            for n, (a, b) in enumerate(cands):
                 if self.cancel.is_set():
                     break
-                if ignore.ignored(meta[a]["path"], meta[b]["path"]):
-                    continue
                 s, _ = align(fps[a], fps[b])
-                if s >= min_sim:
+                if s >= SIM_FLOOR:          # keep every plausible match; the filter is applied live
                     sims[(a, b)] = s
-                    ra, rb = find(a), find(b)
-                    if ra != rb:
-                        ca, cb = comp.get(ra, [ra]), comp.get(rb, [rb])
-                        # don't merge groups if that would rejoin files the user said differ
-                        if ignore.groups and any(ignore.ignored(meta[x]["path"], meta[y]["path"])
-                                                 for x in ca for y in cb):
-                            continue
-                        parent[ra] = rb
-                        comp[rb] = ca + cb
-                        comp.pop(ra, None)
                 if n % 50 == 0:
-                    self.q.put(("status", f"Comparing pair {n}/{len(pairs)}…", n, max(1, len(pairs))))
-            groups = {}
-            for i in meta:
-                groups.setdefault(find(i), []).append(i)
-            result = []
-            for members in groups.values():
-                if len(members) < 2:
-                    continue
-                best = max(members, key=lambda i: (meta[i]["quality"], meta[i]["duration"], meta[i]["size"]))
-                rows = []
-                for i in members:
-                    if i == best:
-                        rows.append((i, 100.0))
-                    else:
-                        k = (min(i, best), max(i, best))
-                        s = sims.get(k)
-                        if s is None:
-                            s, _ = align(fps[i], fps[best])
-                        rows.append((i, s))
-                rows.sort(key=lambda r: (r[0] != best, -r[1]))
-                result.append((best, rows))
-            result.sort(key=lambda g: os.path.basename(meta[g[0]]["path"]).lower())
-            self.q.put(("done", f"Done. {len(files)} files scanned, {len(result)} duplicate groups, "
-                                f"{sum(len(r) - 1 for _, r in result)} duplicate files.", meta, result))
+                    self.q.put(("status", f"Comparing pair {n}/{len(cands)}…", n, max(1, len(cands))))
+            self.q.put(("done", f"Done. {len(files)} files scanned.", meta, sims))
         except Exception as e:
-            self.q.put(("done", f"Error: {e}", {}, []))
+            self.q.put(("done", f"Error: {e}", {}, {}))
 
     def _poll(self):
         try:
@@ -463,9 +533,11 @@ class App(tk.Tk):
                 else:
                     self.status.set(msg[1])
                     self.progress.config(value=self.progress["maximum"])
-                    self.meta, self.groups = msg[2], msg[3]
-                    self._populate()
-                    if self.groups or self.meta:
+                    self.meta, self.pairs = msg[2], msg[3]
+                    self.checked.clear()
+                    self._regroup()
+                    self.status.set(f"{msg[1]} {self._summary()}")
+                    if self.meta:
                         self._save_scan()
                     self.scan_btn.config(state="normal")
                     self.stop_btn.config(state="disabled")
@@ -494,6 +566,53 @@ class App(tk.Tk):
             parts.append(f"{fmt_size(abs(ds))} {'smaller' if ds > 0 else 'larger'}")
         return ", ".join(parts) or "identical"
 
+    # ----------------------------------------------------- live similarity filter
+    def _threshold(self):
+        try:
+            return min(100, max(SIM_FLOOR, int(self.min_sim.get())))
+        except (tk.TclError, ValueError):
+            return None     # user is mid-typing
+
+    def _schedule_filter(self):
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+        self._filter_job = self.after(250, self._apply_filter)
+
+    def _apply_filter(self):
+        self._filter_job = None
+        if self._threshold() is None or not self.meta or str(self.scan_btn["state"]) == "disabled":
+            return
+        self._regroup()
+        self.status.set(f"Showing matches ≥ {self._threshold()}%. {self._summary()}")
+
+    def _regroup(self):
+        thr = self._threshold()
+        self.groups = build_groups(self._visible_meta(), self.pairs, SIM_FLOOR if thr is None else thr,
+                                   self.ignore)
+        visible = {i for _, rows in self.groups for i, _ in rows}
+        self.checked &= visible      # never keep a hidden file ticked for deletion
+        self._populate()
+
+    def _visible_meta(self):
+        """Scan data minus files inside excluded folders (they come back if un-excluded)."""
+        if not self.excluded.keys:
+            return self.meta
+        return {i: m for i, m in self.meta.items() if not self.excluded.contains(m["path"])}
+
+    def _summary(self):
+        vis = self._visible_meta()
+        hidden = len({i for p, s in self.pairs.items() if s < (self._threshold() or 0) for i in p if i in vis}
+                     - {i for _, rows in self.groups for i, _ in rows})
+        return (f"{len(self.groups)} duplicate groups, {sum(len(r) - 1 for _, r in self.groups)} duplicate files"
+                + (f" ({hidden} weaker match(es) hidden by the filter)." if hidden else "."))
+
+    def _forget(self, ids):
+        """Drop files that no longer exist from the scan data."""
+        for i in ids:
+            self.meta.pop(i, None)
+        self.pairs = {k: s for k, s in self.pairs.items() if k[0] in self.meta and k[1] in self.meta}
+        self.checked -= set(ids)
+
     def _populate(self):
         self.tree.delete(*self.tree.get_children())
         self.item_file.clear()
@@ -515,6 +634,26 @@ class App(tk.Tk):
                                       tags=("best",) if is_best else ())
                 self.item_file[it] = i
         self._refresh_checks()
+        self._fit_columns()
+
+    def _fit_columns(self):
+        """Widen the File, Difference and Folder columns to fit their longest text."""
+        from tkinter import font as tkfont
+        f = tkfont.nametofont("TkDefaultFont")
+        need = dict(self._base_widths)
+        for g in self.tree.get_children():
+            items = [g, *self.tree.get_children(g)]
+            for it in items:
+                indent = 40 if it == g else 60
+                need["#0"] = max(need["#0"], f.measure(self.tree.item(it, "text")) + indent)
+                for c in ("difference", "path"):
+                    need[c] = max(need[c], f.measure(str(self.tree.set(it, c))) + 20)
+        for c, w in need.items():
+            self.tree.column(c, width=min(w, 1600))
+
+    def _hscroll(self, e):
+        self.tree.xview_scroll(-60 if e.delta > 0 else 60, "units")
+        return "break"
 
     def _refresh_checks(self):
         for it, i in self.item_file.items():
@@ -587,6 +726,9 @@ class App(tk.Tk):
             menu.add_command(label="Play", command=lambda: os.startfile(path))
             menu.add_command(label="Open file location",
                              command=lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+            folder = os.path.dirname(path)
+            menu.add_command(label="Exclude this file's folder from scans",
+                             command=lambda: self._add_exclusion(folder))
             menu.add_separator()
             group_item = self.tree.parent(it)
             keep_i = self.item_file[it]
@@ -684,13 +826,8 @@ class App(tk.Tk):
                                              f"The kept file is still at:\n{src}\n"
                                              "You can restore the duplicate from the Recycle Bin.")
         self.meta[keep]["path"] = moved_to
-        rows = [r for r in rows if r[0] not in gone]
-        self.checked -= gone
-        if len(rows) >= 2:
-            self.groups[gi] = (best if best not in gone else keep, rows)
-        else:
-            del self.groups[gi]
-        self._populate()
+        self._forget(gone)
+        self._regroup()
         self._save_scan()
         self.status.set(f"Kept {os.path.basename(moved_to)} in {os.path.dirname(moved_to)}; "
                         f"recycled {len(gone)} duplicate(s).")
@@ -705,8 +842,7 @@ class App(tk.Tk):
             return
         self.ignore.add([self.meta[i]["path"] for i, _ in rows])
         self.checked.difference_update(i for i, _ in rows)
-        del self.groups[gi]
-        self._populate()
+        self._regroup()
         self._save_scan()
         self.status.set("Group added to the ignore list.")
 
@@ -747,16 +883,82 @@ class App(tk.Tk):
         ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
         fill()
 
+    # ------------------------------------------------------- excluded folders
+    def _add_exclusion(self, folder, parent=None):
+        if not self.excluded.add(folder):
+            messagebox.showinfo("Excluded folders", "That folder is already excluded.", parent=parent or self)
+            return False
+        self._after_exclusion_change()
+        self.status.set(f"Excluded {folder} and everything inside it. {self._summary()}")
+        return True
+
+    def _after_exclusion_change(self):
+        if self.meta and str(self.scan_btn["state"]) != "disabled":
+            self._regroup()
+
+    def _exclude_browse(self, parent=None):
+        d = filedialog.askdirectory(title="Choose a folder to exclude from scans",
+                                    initialdir=self.folder.get() or None, parent=parent or self)
+        if d:
+            self._add_exclusion(d, parent)
+
+    def _manage_excluded(self):
+        win = tk.Toplevel(self)
+        win.title("Excluded folders")
+        win.geometry("650x360")
+        win.transient(self)
+        ttk.Label(win, text="These folders, their subfolders and all files inside them are skipped when scanning.",
+                  padding=8).pack(anchor="w")
+        frame = ttk.Frame(win)
+        frame.pack(fill="both", expand=True, padx=8)
+        lb = tk.Listbox(frame, selectmode="extended", activestyle="none")
+        sb = ttk.Scrollbar(frame, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def fill():
+            lb.delete(0, "end")
+            for f in self.excluded.folders:
+                lb.insert("end", f)
+
+        def add():
+            self._exclude_browse(parent=win)
+            fill()
+
+        def remove():
+            for f in [lb.get(n) for n in lb.curselection()]:
+                self.excluded.remove(f)
+            self._after_exclusion_change()
+            fill()
+
+        def clear_all():
+            if self.excluded.folders and messagebox.askyesno(
+                    "Clear", "Remove every folder from the excluded list?", parent=win):
+                for f in list(self.excluded.folders):
+                    self.excluded.remove(f)
+                self._after_exclusion_change()
+                fill()
+
+        btns = ttk.Frame(win, padding=8)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Add folder…", command=add).pack(side="left")
+        ttk.Button(btns, text="Remove selected", command=remove).pack(side="left", padx=6)
+        ttk.Button(btns, text="Clear all", command=clear_all).pack(side="left")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+        fill()
+
     # ----------------------------------------------------- save / load / export
     def _save_scan(self, notify=False):
-        if not self.groups and not self.meta:
+        if not self.meta:
             if notify:
                 messagebox.showinfo("Save scan", "There is no scan to save yet.")
             return
-        used = {i for _, rows in self.groups for i, _ in rows}
-        data = {"version": 1, "folder": self.scan_folder, "min_similarity": self.min_sim.get(),
+        used = {i for p in self.pairs for i in p}
+        data = {"version": 2, "folder": self.scan_folder, "min_similarity": self._threshold() or 60,
                 "scanned_files": len(self.meta),
                 "meta": {str(i): self.meta[i] for i in used},
+                "pairs": [[a, b, round(s, 2)] for (a, b), s in self.pairs.items()],
                 "groups": [[best, [[i, s] for i, s in rows]] for best, rows in self.groups]}
         try:
             write_json(SCAN_FILE, data)
@@ -780,22 +982,22 @@ class App(tk.Tk):
             messagebox.showinfo("Load scan", "No saved scan was found.")
             return
         meta = {int(k): v for k, v in data["meta"].items()}
-        groups = []
-        for best, rows in data["groups"]:
-            rows = [(i, s) for i, s in rows if os.path.exists(meta[i]["path"])]
-            rows = [r for r in rows if not any(self.ignore.ignored(meta[r[0]]["path"], meta[o]["path"])
-                                               for o, _ in rows if o != r[0])] if self.ignore.groups else rows
-            if len(rows) >= 2:
-                if best not in {i for i, _ in rows}:
-                    best = max((i for i, _ in rows), key=lambda i: (meta[i]["quality"], meta[i]["duration"]))
-                groups.append((best, rows))
-        self.meta, self.groups, self.scan_folder = meta, groups, data.get("folder", "")
+        if "pairs" in data:
+            pairs = {(min(a, b), max(a, b)): s for a, b, s in data["pairs"]}
+        else:   # older saves only stored each file's similarity to its group's best copy
+            pairs = {(min(i, best), max(i, best)): s
+                     for best, rows in data["groups"] for i, s in rows if i != best}
+        self.meta, self.pairs, self.scan_folder = meta, pairs, data.get("folder", "")
+        self._forget([i for i, m in meta.items() if not os.path.exists(m["path"])])
         self.folder.set(self.scan_folder)
-        self.min_sim.set(data.get("min_similarity", 60))
         self.checked.clear()
-        self._populate()
-        self.status.set(f"Loaded saved scan of {self.scan_folder}: {len(groups)} duplicate group(s). "
-                        "Files deleted since then were left out. Press Scan to rescan.")
+        self.min_sim.set(data.get("min_similarity", 60))
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+            self._filter_job = None
+        self._regroup()
+        self.status.set(f"Loaded saved scan of {self.scan_folder}: {self._summary()} "
+                        "Files deleted since then were left out.")
 
     def _export(self, kind):
         if not self.groups:
@@ -865,14 +1067,8 @@ class App(tk.Tk):
             return
         recycle(paths)
         gone = {i for i in self.checked if not os.path.exists(self.meta[i]["path"])}
-        new_groups = []
-        for best, rows in self.groups:
-            rows = [r for r in rows if r[0] not in gone]
-            if len(rows) >= 2:
-                new_groups.append((best if best not in gone else rows[0][0], rows))
-        self.groups = new_groups
-        self.checked -= gone
-        self._populate()
+        self._forget(gone)
+        self._regroup()
         self._save_scan()
         failed = len(paths) - len(gone)
         self.status.set(f"Moved {len(gone)} file(s) to the Recycle Bin."
